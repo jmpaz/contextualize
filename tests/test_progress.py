@@ -215,3 +215,31 @@ def test_progress_events_returns_a_copy_filtered_by_context() -> None:
     scoped.clear()
     assert len(progress_events("one-call")) == 1
     reset_progress()
+
+
+def test_clear_progress_context_and_event_bound(monkeypatch) -> None:
+    from contextualize import progress as progress_module
+
+    reset_progress()
+    monkeypatch.setattr(progress_module, "_MAX_EVENTS", 5)
+
+    t1 = set_progress_context("req-1")
+    try:
+        for i in range(4):
+            record_progress("arena", "block", "cache_hit", count=i)
+    finally:
+        reset_progress_context(t1)
+
+    t2 = set_progress_context("req-2")
+    try:
+        for i in range(3):
+            record_progress("arena", "block", "cache_hit", count=i)
+    finally:
+        reset_progress_context(t2)
+
+    assert len(progress_events()) == 5
+    removed = progress_module.clear_progress_context("req-1")
+    assert removed == 2
+    assert progress_events("req-1") == []
+    assert len(progress_events("req-2")) == 3
+    reset_progress()

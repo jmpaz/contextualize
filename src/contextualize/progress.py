@@ -18,6 +18,7 @@ _CURRENT_CONTEXT: ContextVar[str | None] = ContextVar(
     "contextualize_progress_context", default=None
 )
 _EVENTS: list["ProgressEvent"] = []
+_MAX_EVENTS = 10_000
 _LOCK = threading.Lock()
 _JOURNAL_HANDLE: Any = None
 _JOURNAL_FAILED = False
@@ -44,6 +45,16 @@ def reset_progress() -> None:
     reporter = _current_reporter()
     if reporter is not None:
         reporter.reset()
+
+
+def clear_progress_context(context: str) -> int:
+    """Remove buffered progress events recorded under `context`."""
+    if not context:
+        return 0
+    with _LOCK:
+        before = len(_EVENTS)
+        _EVENTS[:] = [event for event in _EVENTS if event.context != context]
+        return before - len(_EVENTS)
 
 
 def set_live_progress(
@@ -115,6 +126,8 @@ def record_progress(
     )
     with _LOCK:
         _EVENTS.append(event)
+        if len(_EVENTS) > _MAX_EVENTS:
+            del _EVENTS[: len(_EVENTS) - _MAX_EVENTS]
         _append_to_journal(event)
     reporter = _current_reporter()
     if reporter is not None:
