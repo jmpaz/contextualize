@@ -1,3 +1,4 @@
+from .sqlite_cache import SqliteLruCache, close_cached_connections
 from .url import (
     DEFAULT_TTL,
     URL_CACHE_ROOT,
@@ -23,7 +24,9 @@ __all__ = [
     "DEFAULT_TTL",
     "ARTIFACT_CACHE_ROOT",
     "SourceArtifact",
+    "SqliteLruCache",
     "URL_CACHE_ROOT",
+    "close_cached_connections",
     "get_cached",
     "get_source_artifact",
     "get_cached_local_media_transcript_result",

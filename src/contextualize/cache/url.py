@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
+from .sqlite_cache import SqliteLruCache, _parse_positive_int_env
+
 URL_CACHE_ROOT = Path(
     os.environ.get(
         "CONTEXTUALIZE_URL_CACHE",
@@ -17,6 +19,8 @@ URL_CACHE_ROOT = Path(
 )
 DEFAULT_TTL = timedelta(days=7)
 CACHE_VERSION = 1
+DEFAULT_URL_CACHE_MAX_ENTRIES = 4_096
+DEFAULT_URL_CACHE_MAX_BYTES = 256 * 1024 * 1024
 
 
 @dataclass
@@ -27,6 +31,18 @@ class CacheMetadata:
     content_type: str | None
     size_bytes: int
     cache_version: int = CACHE_VERSION
+
+
+def _url_sqlite_cache() -> SqliteLruCache:
+    return SqliteLruCache(
+        URL_CACHE_ROOT / "url_cache.sqlite3",
+        max_entries=_parse_positive_int_env(
+            "CONTEXTUALIZE_URL_CACHE_MAX_ENTRIES", DEFAULT_URL_CACHE_MAX_ENTRIES
+        ),
+        max_bytes=_parse_positive_int_env(
+            "CONTEXTUALIZE_URL_CACHE_MAX_BYTES", DEFAULT_URL_CACHE_MAX_BYTES
+        ),
+    )
 
 
 def parse_duration(s: str) -> timedelta:
@@ -94,6 +110,16 @@ def _load_metadata(meta_path: Path) -> CacheMetadata | None:
         with open(meta_path, encoding="utf-8") as f:
             data = json.load(f)
         return CacheMetadata(**data)
+    except (OSError, json.JSONDecodeError, TypeError, KeyError):
+        return None
+
+
+def _decode_metadata(raw_meta: str | None) -> CacheMetadata | None:
+    if not raw_meta:
+        return None
+    try:
+        data = json.loads(raw_meta)
+        return CacheMetadata(**data)
     except (json.JSONDecodeError, TypeError, KeyError):
         return None
 
@@ -109,26 +135,51 @@ def is_expired(metadata: CacheMetadata, ttl: timedelta) -> bool:
         return True
 
 
+def _get_legacy_cached(url: str, ttl: timedelta) -> tuple[str, CacheMetadata] | None:
+    content_path, meta_path = _get_cache_paths(url)
+    if not content_path.exists():
+        return None
+    metadata = _load_metadata(meta_path)
+    if metadata is None or metadata.cache_version != CACHE_VERSION:
+        return None
+    if is_expired(metadata, ttl):
+        return None
+    try:
+        return content_path.read_text(encoding="utf-8"), metadata
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def get_cached(url: str, ttl: timedelta | None = None) -> str | None:
     if ttl is None:
         ttl = DEFAULT_TTL
 
-    content_path, meta_path = _get_cache_paths(url)
+    key = get_cache_key(url)
+    cache = _url_sqlite_cache()
+    record = cache.get(key)
+    if record is not None:
+        payload, raw_meta, _created_at = record
+        metadata = _decode_metadata(raw_meta)
+        if (
+            metadata is not None
+            and metadata.cache_version == CACHE_VERSION
+            and not is_expired(metadata, ttl)
+        ):
+            try:
+                return payload.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
 
-    if not content_path.exists():
+    legacy = _get_legacy_cached(url, ttl)
+    if legacy is None:
         return None
-
-    metadata = _load_metadata(meta_path)
-    if metadata is None:
-        return None
-
-    if is_expired(metadata, ttl):
-        return None
-
-    try:
-        return content_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
+    content, metadata = legacy
+    cache.put(
+        key,
+        content.encode("utf-8"),
+        json.dumps(asdict(metadata), separators=(",", ":")),
+    )
+    return content
 
 
 def store_cached(
@@ -136,20 +187,18 @@ def store_cached(
     content: str,
     content_type: str | None = None,
 ) -> None:
-    URL_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-
-    content_path, meta_path = _get_cache_paths(url)
-
-    content_path.write_text(content, encoding="utf-8")
-
+    payload = content.encode("utf-8")
     metadata = CacheMetadata(
         url=url,
         normalized_url=normalize_url(url),
         fetched_at=datetime.now(timezone.utc).isoformat(),
         content_type=content_type,
-        size_bytes=len(content.encode("utf-8")),
+        size_bytes=len(payload),
         cache_version=CACHE_VERSION,
     )
-
-    with open(meta_path, "w", encoding="utf-8") as f:
-        json.dump(asdict(metadata), f, indent=2)
+    key = get_cache_key(url)
+    _url_sqlite_cache().put(
+        key,
+        payload,
+        json.dumps(asdict(metadata), separators=(",", ":")),
+    )

@@ -2,6 +2,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Optional, Union
 
@@ -12,6 +16,20 @@ TOKEN_CACHE_ROOT = Path(
     )
 )
 TOKEN_CACHE_VERSION = 1
+DEFAULT_TOKEN_CACHE_MAX_ENTRIES = 100_000
+DEFAULT_TOKEN_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_PARALLEL_TOKEN_THRESHOLD = 131_072
+_TTOK_RS_MAX_CHARS = 524_288
+_TTOK_RS_ENCODINGS = frozenset(
+    {
+        "o200k_base",
+        "cl100k_base",
+        "p50k_base",
+        "p50k_edit",
+        "r50k_base",
+        "gpt2",
+    }
+)
 
 
 def get_config_path(custom_path=None):
@@ -226,6 +244,135 @@ def brace_expand(pattern: str) -> list[str]:
     return out
 
 
+@lru_cache(maxsize=16)
+def _get_tiktoken_encoding(
+    encoding_str: Optional[str] = "cl100k_base",
+    model_str: Optional[str] = None,
+):
+    import tiktoken
+
+    if encoding_str:
+        try:
+            return tiktoken.get_encoding(encoding_str)
+        except ValueError:
+            try:
+                return tiktoken.encoding_for_model(encoding_str)
+            except KeyError:
+                raise ValueError(f"Unknown encoding {encoding_str}") from None
+    if model_str:
+        return tiktoken.encoding_for_model(model_str)
+    raise ValueError("Must provide an encoding_str or a model_str")
+
+
+def _split_safe_token_chunks(text: str, num_chunks: int) -> list[str]:
+    n = len(text)
+    if num_chunks <= 1 or n < _PARALLEL_TOKEN_THRESHOLD:
+        return [text]
+    step = n // num_chunks
+    chunks: list[str] = []
+    start = 0
+    for index in range(1, num_chunks):
+        target = index * step
+        if target <= start:
+            continue
+        pos = text.find("\n", target)
+        while pos != -1 and pos + 1 < n:
+            if pos > start:
+                prev = text[pos - 1]
+                nxt = text[pos + 1]
+                if (
+                    prev.isascii()
+                    and not prev.isspace()
+                    and nxt.isascii()
+                    and nxt.isalnum()
+                ):
+                    chunks.append(text[start : pos + 1])
+                    start = pos + 1
+                    break
+            pos = text.find("\n", pos + 1)
+    if start < n:
+        chunks.append(text[start:])
+    return chunks
+
+
+def _ttok_rs_disabled() -> bool:
+    raw = (os.environ.get("CONTEXTUALIZE_DISABLE_TTOK_RS") or "").strip().lower()
+    return raw in {"1", "true", "yes"}
+
+
+def _find_ttok_rs() -> str | None:
+    if _ttok_rs_disabled():
+        return None
+    return shutil.which("ttok-rs")
+
+
+def _count_tokens_with_ttok_rs(text: str, encoding_name: str) -> int | None:
+    if encoding_name not in _TTOK_RS_ENCODINGS or "<|" in text:
+        return None
+    binary = _find_ttok_rs()
+    if not binary:
+        return None
+    try:
+        completed = subprocess.run(
+            [binary, "-e", encoding_name],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        return int(completed.stdout.decode("utf-8").strip())
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _count_tiktoken_fast(
+    text: str,
+    encoding_str: str = "cl100k_base",
+) -> Dict[str, Union[int, str]]:
+    if not text and encoding_str in _TTOK_RS_ENCODINGS:
+        return {"count": 0, "method": encoding_str}
+
+    if (
+        "tiktoken" not in sys.modules
+        and len(text) <= _TTOK_RS_MAX_CHARS
+        and encoding_str in _TTOK_RS_ENCODINGS
+        and "<|" not in text
+    ):
+        fast_count = _count_tokens_with_ttok_rs(text, encoding_str)
+        if fast_count is not None:
+            return {"count": fast_count, "method": encoding_str}
+
+    try:
+        encoding = _get_tiktoken_encoding(encoding_str=encoding_str)
+    except Exception:
+        fallback_count = _count_tokens_with_ttok_rs(text, encoding_str)
+        if fallback_count is not None:
+            return {"count": fallback_count, "method": encoding_str}
+        raise
+
+    if len(text) >= _PARALLEL_TOKEN_THRESHOLD:
+        workers = min(8, os.cpu_count() or 1)
+        chunks = _split_safe_token_chunks(text, workers)
+        if len(chunks) > 1:
+            token_lists = encoding.encode_ordinary_batch(
+                chunks, num_threads=len(chunks)
+            )
+            return {
+                "count": sum(len(tokens) for tokens in token_lists),
+                "method": encoding.name,
+            }
+
+    return {
+        "count": len(encoding.encode_ordinary(text)),
+        "method": encoding.name,
+    }
+
+
 def call_tiktoken(
     text: str,
     encoding_str: Optional[str] = "cl100k_base",
@@ -236,16 +383,8 @@ def call_tiktoken(
 
     If `encoding_str` is None but `model_str` is provided, detect the encoding for that model.
     """
-    import tiktoken
-
-    if encoding_str:
-        encoding = tiktoken.get_encoding(encoding_str)
-    elif model_str:
-        encoding = tiktoken.encoding_for_model(model_str)
-    else:
-        raise ValueError("Must provide an encoding_str or a model_str")
-
-    tokens = encoding.encode(text, disallowed_special=())
+    encoding = _get_tiktoken_encoding(encoding_str=encoding_str, model_str=model_str)
+    tokens = encoding.encode_ordinary(text)
     return {"tokens": tokens, "count": len(tokens), "encoding": encoding.name}
 
 
@@ -266,38 +405,74 @@ def _token_cache_path(cache_key: str) -> Path:
     return TOKEN_CACHE_ROOT / cache_key[:2] / f"{cache_key}.json"
 
 
-def _read_token_cache(cache_key: str) -> Dict[str, Union[int, str]] | None:
-    path = _token_cache_path(cache_key)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
+def _token_sqlite_cache():
+    from .cache.sqlite_cache import SqliteLruCache, _parse_positive_int_env
 
-    if data.get("cache_version") != TOKEN_CACHE_VERSION:
+    return SqliteLruCache(
+        TOKEN_CACHE_ROOT / "token_cache.sqlite3",
+        max_entries=_parse_positive_int_env(
+            "CONTEXTUALIZE_TOKEN_CACHE_MAX_ENTRIES",
+            DEFAULT_TOKEN_CACHE_MAX_ENTRIES,
+        ),
+        max_bytes=_parse_positive_int_env(
+            "CONTEXTUALIZE_TOKEN_CACHE_MAX_BYTES",
+            DEFAULT_TOKEN_CACHE_MAX_BYTES,
+        ),
+    )
+
+
+def _decode_token_cache_payload(
+    raw: bytes,
+) -> Dict[str, Union[int, str]] | None:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("cache_version") != TOKEN_CACHE_VERSION:
         return None
     count = data.get("count")
     method = data.get("method")
-    if not isinstance(count, int) or not isinstance(method, str):
+    if isinstance(count, bool) or not isinstance(count, int) or not isinstance(method, str):
         return None
     return {"count": count, "method": method}
 
 
-def _write_token_cache(cache_key: str, count: int, method: str) -> None:
+def _read_legacy_token_cache(cache_key: str) -> Dict[str, Union[int, str]] | None:
     path = _token_cache_path(cache_key)
+    if not path.exists():
+        return None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        payload = {
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    return _decode_token_cache_payload(raw)
+
+
+def _read_token_cache(cache_key: str) -> Dict[str, Union[int, str]] | None:
+    cache = _token_sqlite_cache()
+    record = cache.get(cache_key)
+    if record is not None:
+        decoded = _decode_token_cache_payload(record[0])
+        if decoded is not None:
+            return decoded
+
+    legacy = _read_legacy_token_cache(cache_key)
+    if legacy is not None:
+        _write_token_cache(cache_key, int(legacy["count"]), str(legacy["method"]))
+        return legacy
+    return None
+
+
+def _write_token_cache(cache_key: str, count: int, method: str) -> None:
+    payload = json.dumps(
+        {
             "cache_version": TOKEN_CACHE_VERSION,
             "count": count,
             "method": method,
-        }
-        tmp.write_text(json.dumps(payload), encoding="utf-8")
-        tmp.replace(path)
-    except OSError:
-        return
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    _token_sqlite_cache().put(cache_key, payload)
 
 
 def count_tokens(text: str, target: str = "cl100k_base") -> Dict[str, Union[int, str]]:
@@ -333,11 +508,8 @@ def count_tokens(text: str, target: str = "cl100k_base") -> Dict[str, Union[int,
         except Exception as e:
             print(f"Error using Anthropic API: {str(e)}. Falling back to tiktoken.")
 
-    # Fall back to tiktoken
-    result = call_tiktoken(
-        text, encoding_str=target if "claude" not in target.lower() else "cl100k_base"
-    )
-    output = {"count": result["count"], "method": f"{result['encoding']}"}
+    encoding_str = target if "claude" not in target.lower() else "cl100k_base"
+    output = _count_tiktoken_fast(text, encoding_str=encoding_str)
     if cache_key is not None:
-        _write_token_cache(cache_key, output["count"], output["method"])
+        _write_token_cache(cache_key, int(output["count"]), str(output["method"]))
     return output
