@@ -26,7 +26,6 @@ from ..plugins.resolve import (
 from ..plugins.reference import PluginReference
 from ..progress import log_progress, record_progress
 from ..runtime import get_payload_media_jobs
-from ..git.target import parse_git_target
 from ..utils import brace_expand, count_tokens
 from .file import FileExistenceReference, FileReference
 from .audio_transcription import is_media_suffix
@@ -45,6 +44,28 @@ from .address import split_mark_address
 from .url import URLReference
 
 _EXTERNAL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def _is_local_filesystem_target(
+    target: str,
+    path: str,
+    symbols: list[str],
+    mark: Any,
+) -> bool:
+    if mark is not None or is_http_url(target) or "://" in target:
+        return False
+    if not symbols:
+        if _EXTERNAL_SCHEME_RE.match(target) and not looks_like_windows_drive(target):
+            return False
+        return os.path.exists(target)
+    if not os.path.isfile(path):
+        return False
+    return (
+        os.sep in path
+        or "/" in path
+        or "." in path
+        or looks_like_windows_drive(path)
+    )
 
 
 @dataclass
@@ -434,35 +455,40 @@ def create_file_references(
         target = spec_opts.get("target", raw_path)
         target, mark = split_mark_address(target)
         path, symbols = split_spec_symbols(target)
-        plugin_refs, plugin_claimed = resolve_plugin_references(
-            target,
-            format=format,
-            label=label,
-            label_suffix=label_suffix,
-            include_token_count=include_token_count,
-            token_target=token_target,
-            inject=inject,
-            depth=depth,
-            trace_collector=trace_collector,
-            use_cache=use_cache,
-            cache_ttl=cache_ttl,
-            refresh_cache=refresh_cache,
-            overrides=effective_plugin_overrides,
-            span=mark.as_span() if mark is not None else None,
-        )
-        if plugin_refs:
-            file_references.extend(plugin_refs)
-            continue
-        if plugin_claimed:
-            continue
+        if not _is_local_filesystem_target(target, path, symbols, mark):
+            plugin_refs, plugin_claimed = resolve_plugin_references(
+                target,
+                format=format,
+                label=label,
+                label_suffix=label_suffix,
+                include_token_count=include_token_count,
+                token_target=token_target,
+                inject=inject,
+                depth=depth,
+                trace_collector=trace_collector,
+                use_cache=use_cache,
+                cache_ttl=cache_ttl,
+                refresh_cache=refresh_cache,
+                overrides=effective_plugin_overrides,
+                span=mark.as_span() if mark is not None else None,
+            )
+            if plugin_refs:
+                file_references.extend(plugin_refs)
+                continue
+            if plugin_claimed:
+                continue
 
-        if (
-            _EXTERNAL_SCHEME_RE.match(target)
-            and not is_http_url(target)
-            and not looks_like_windows_drive(target)
-            and parse_git_target(target) is None
-        ):
-            raise ValueError(f"No plugin could resolve external target: {target}")
+            if (
+                _EXTERNAL_SCHEME_RE.match(target)
+                and not is_http_url(target)
+                and not looks_like_windows_drive(target)
+            ):
+                from ..git.target import parse_git_target
+
+                if parse_git_target(target) is None:
+                    raise ValueError(
+                        f"No plugin could resolve external target: {target}"
+                    )
 
         if is_http_url(target):
             gist_id = parse_gist_url(target)

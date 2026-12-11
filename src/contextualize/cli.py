@@ -251,6 +251,27 @@ def _command_help_limit(formatter: click.HelpFormatter, names: Sequence[str]) ->
     return max(formatter.width - first_col - 2, 10)
 
 
+_PLUGIN_CLI_COMMANDS = frozenset({"cat", "hydrate", "payload", "contexts"})
+_PLUGIN_CMD_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def _prune_stale_plugin_params(command: click.Command) -> None:
+    synced_gen = getattr(command, "_contextualize_synced_cli_generation", None)
+    if synced_gen is None:
+        return
+    from .plugins.loader import plugin_cache_generation
+
+    if synced_gen == plugin_cache_generation():
+        return
+    command.params = [
+        param
+        for param in command.params
+        if getattr(param, "_contextualize_plugin_name", None) is None
+    ]
+    setattr(command, "_contextualize_synced_cli_generation", None)
+    setattr(command, "_contextualize_synced_cli_plugins", set())
+
+
 class OrderedGroup(click.Group):
     def __init__(
         self,
@@ -265,6 +286,10 @@ class OrderedGroup(click.Group):
             (title, set(commands)) for title, commands in (command_groups or [])
         ]
 
+    def _builtin_command_names(self) -> set[str]:
+        plugin_names = set(getattr(self, "_contextualize_plugin_root_names", ()))
+        return (set(self.commands) - plugin_names) | {"auth"}
+
     def list_commands(self, ctx: click.Context) -> list[str]:
         self._sync_dynamic_commands()
         if not self._commands_order:
@@ -278,6 +303,16 @@ class OrderedGroup(click.Group):
         return ordered + remaining
 
     def get_command(self, ctx: click.Context, cmd_name: str):
+        if cmd_name == "auth":
+            from .plugins.auth import sync_plugin_auth_group
+
+            sync_plugin_auth_group(self)
+            return super().get_command(ctx, cmd_name)
+        plugin_names = set(getattr(self, "_contextualize_plugin_root_names", ()))
+        if cmd_name in self.commands and cmd_name not in plugin_names:
+            command = self.commands[cmd_name]
+            _prune_stale_plugin_params(command)
+            return command
         self._sync_dynamic_commands()
         return super().get_command(ctx, cmd_name)
 
@@ -340,6 +375,11 @@ class PluginGroupedCommand(click.Command):
     def format_options(
         self, ctx: click.Context, formatter: click.HelpFormatter
     ) -> None:
+        root_command = ctx.find_root().command
+        if isinstance(root_command, click.Group):
+            from .plugins.cli import sync_plugin_cli_commands
+
+            sync_plugin_cli_commands(root_command)
         option_records: list[tuple[str | None, tuple[str, str]]] = []
         for param in self.get_params(ctx):
             if not isinstance(param, click.Option) or param.hidden:
@@ -501,21 +541,86 @@ def _find_subcommand(args, known_commands, value_opts):
     return None, has_positional
 
 
-def _command_option_strings(group, ctx, args, sub_idx):
-    """Collect the option strings of the invoked command and of the nested
-    subcommands named after it, such as ``contexts hydrate``."""
+def _first_positional_token(args, value_opts):
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == "--":
+            return args[i + 1] if i + 1 < n else None
+        if arg in value_opts and i + 1 < n:
+            i += 2
+            continue
+        if not arg.startswith("-"):
+            return arg
+        i += 1
+    return None
+
+
+def _command_option_sets(group, ctx, args, sub_idx):
     option_strings: set[str] = set()
+    value_options: set[str] = set()
     command = group.get_command(ctx, args[sub_idx])
     remaining = iter(args[sub_idx + 1 :])
     while command is not None:
+        _prune_stale_plugin_params(command)
         for param in command.params:
             if isinstance(param, click.Option):
-                option_strings.update((*param.opts, *param.secondary_opts))
+                opts = (*param.opts, *param.secondary_opts)
+                option_strings.update(opts)
+                if not (param.is_flag or param.count):
+                    value_options.update(opts)
         if not isinstance(command, click.Group):
             break
-        names = set(command.list_commands(ctx))
+        names = set(command.commands)
         name = next((arg for arg in remaining if arg in names), None)
-        command = command.get_command(ctx, name) if name else None
+        command = command.commands.get(name) if name else None
+    return option_strings, value_options
+
+
+def _args_need_plugin_cli_sync(args_tail, known_opts, value_opts, help_names) -> bool:
+    short_opts = {
+        o for o in known_opts if len(o) == 2 and o[0] == "-" and o[1] != "-"
+    }
+    short_value_opts = {o for o in short_opts if o in value_opts}
+    i = 0
+    n = len(args_tail)
+    while i < n:
+        arg = args_tail[i]
+        if arg == "--":
+            return False
+        if arg in help_names:
+            return True
+        if arg.startswith("--"):
+            opt_name, has_eq, _ = arg.partition("=")
+            if opt_name not in known_opts:
+                return True
+            if opt_name in value_opts and not has_eq and i + 1 < n:
+                i += 2
+                continue
+        elif arg.startswith("-") and len(arg) > 1:
+            if arg in known_opts:
+                if arg in value_opts and i + 1 < n:
+                    i += 2
+                    continue
+            else:
+                chars = arg[1:]
+                j = 0
+                while j < len(chars):
+                    opt = f"-{chars[j]}"
+                    if opt not in short_opts:
+                        return True
+                    if opt in short_value_opts:
+                        if j + 1 == len(chars) and i + 1 < n:
+                            i += 1
+                        break
+                    j += 1
+        i += 1
+    return False
+
+
+def _command_option_strings(group, ctx, args, sub_idx):
+    option_strings, _ = _command_option_sets(group, ctx, args, sub_idx)
     return option_strings
 
 
@@ -625,18 +730,47 @@ class DefaultCommandGroup(OrderedGroup):
     def _route(self, ctx, args):
         help_names = set(ctx.help_option_names or ())
         all_opts, value_opts = _classify_root_options(self.get_params(ctx), help_names)
-        try:
-            known_commands = set(self.list_commands(ctx))
-        except Exception:
-            known_commands = set(self._commands_order)
+        builtin_commands = self._builtin_command_names()
 
-        sub_idx, has_positional = _find_subcommand(args, known_commands, value_opts)
+        sub_idx, has_positional = _find_subcommand(args, builtin_commands, value_opts)
         if sub_idx is None:
             if not has_positional:
                 return args
-            args = [DEFAULT_COMMAND, *args]
-            sub_idx = 0
-        command_opts = _command_option_strings(self, ctx, args, sub_idx)
+            first_pos = _first_positional_token(args, value_opts)
+            if first_pos is not None and _PLUGIN_CMD_NAME_RE.fullmatch(first_pos):
+                from .plugins.cli import sync_plugin_root_commands
+                from .plugins.loader import get_plugin_entrypoints
+
+                if get_plugin_entrypoints():
+                    sync_plugin_root_commands(self)
+                    known_commands = set(self.commands) | {"auth"}
+                    sub_idx, has_positional = _find_subcommand(
+                        args, known_commands, value_opts
+                    )
+            if sub_idx is None:
+                args = [DEFAULT_COMMAND, *args]
+                sub_idx = 0
+
+        cmd_name = args[sub_idx]
+        if cmd_name == "auth":
+            from .plugins.auth import sync_plugin_auth_group
+
+            sync_plugin_auth_group(self)
+
+        command_opts, command_value_opts = _command_option_sets(
+            self, ctx, args, sub_idx
+        )
+        if cmd_name in _PLUGIN_CLI_COMMANDS and _args_need_plugin_cli_sync(
+            args[sub_idx + 1 :],
+            all_opts | command_opts,
+            value_opts | command_value_opts,
+            help_names,
+        ):
+            from .plugins.cli import sync_plugin_cli_commands
+
+            sync_plugin_cli_commands(self)
+            command_opts, _ = _command_option_sets(self, ctx, args, sub_idx)
+
         return _forward_root_options(args, sub_idx, all_opts - command_opts, value_opts)
 
     def shell_complete(self, ctx, incomplete):
@@ -1125,10 +1259,6 @@ def process_output(ctx, subcommand_output, *args, **kwargs):
 
     token_target = ctx.obj.get("token_target", "cl100k_base")
 
-    token_info = count_tokens(final_output, target=token_target)
-    token_count = token_info["count"]
-    token_method = token_info["method"]
-
     write_file = ctx.obj["write_file"]
     copy_flag = ctx.obj["copy"]
     count_flag = ctx.obj.get("count_only")
@@ -1148,6 +1278,9 @@ def process_output(ctx, subcommand_output, *args, **kwargs):
         raise click.ClickException(msg)
 
     if write_file:
+        token_info = count_tokens(final_output, target=token_target)
+        token_count = token_info["count"]
+        token_method = token_info["method"]
         with open(write_file, "w", encoding="utf-8") as f:
             f.write(final_output)
         if trace_output:
@@ -1226,9 +1359,10 @@ def process_output(ctx, subcommand_output, *args, **kwargs):
                 )
 
                 delivery = session.copy(final_segment, f"segment {i}/{len(segments)}")
-                tokens = count_tokens(final_segment, target=token_target)["count"]
+                segment_info = count_tokens(final_segment, target=token_target)
+                tokens = segment_info["count"]
                 amount = (
-                    f"{tokens} tokens ({token_method})"
+                    f"{tokens} tokens ({segment_info['method']})"
                     if i == 1
                     else f"{tokens} tokens"
                 )
@@ -1245,6 +1379,9 @@ def process_output(ctx, subcommand_output, *args, **kwargs):
                 click.echo(trace_output)
         session.finish()
     elif count_flag:
+        token_info = count_tokens(final_output, target=token_target)
+        token_count = token_info["count"]
+        token_method = token_info["method"]
         if trace_output:
             click.echo(trace_output)
             click.echo("\n-----\n")
@@ -1287,6 +1424,9 @@ def process_output(ctx, subcommand_output, *args, **kwargs):
                 click.echo(trace_output)
                 click.echo("\n-----\n")
         else:
+            token_info = count_tokens(final_output, target=token_target)
+            token_count = token_info["count"]
+            token_method = token_info["method"]
             delivery = session.copy(final_output, "output")
             if trace_output:
                 click.echo(trace_output)
@@ -1453,12 +1593,12 @@ def payload_cmd(
     set_refresh_videos(refresh_videos)
     set_refresh_audio(refresh_audio)
 
-    from .plugins import collect_plugin_cli_overrides
+    from .plugins.cli import collect_plugin_cli_overrides
 
     command_params = dict(ctx.params)
     command_params.update(extra_params)
     plugin_overrides = _merge_cli_overrides(
-        collect_plugin_cli_overrides("payload", command_params),
+        collect_plugin_cli_overrides("payload", command_params, command=ctx.command),
         _video_cli_overrides(command_params),
     )
 
@@ -1738,7 +1878,7 @@ def _context_hydrate_overrides(
     embedded_resolution,
     extra_params,
 ):
-    from .plugins import collect_plugin_cli_overrides
+    from .plugins.cli import collect_plugin_cli_overrides
 
     from .manifest.hydrate import HydrateOverrides
 
@@ -1770,7 +1910,7 @@ def _context_hydrate_overrides(
     command_params = dict(ctx.params)
     command_params.update(extra_params)
     plugin_overrides = _merge_cli_overrides(
-        collect_plugin_cli_overrides("hydrate", command_params),
+        collect_plugin_cli_overrides("hydrate", command_params, command=ctx.command),
         _video_cli_overrides(command_params),
     )
 
@@ -2325,7 +2465,7 @@ def hydrate_cmd(
     if used_options:
         click.echo(f"ignoring global options [{', '.join(used_options)}]", err=True)
 
-    from .plugins import collect_plugin_cli_overrides
+    from .plugins.cli import collect_plugin_cli_overrides
 
     from .manifest.hydrate import (
         HydrateOverrides,
@@ -2365,7 +2505,7 @@ def hydrate_cmd(
     command_params = dict(ctx.params)
     command_params.update(extra_params)
     plugin_overrides = _merge_cli_overrides(
-        collect_plugin_cli_overrides("hydrate", command_params),
+        collect_plugin_cli_overrides("hydrate", command_params, command=ctx.command),
         _video_cli_overrides(command_params),
     )
 
@@ -2791,23 +2931,17 @@ def cat_cmd(
 
     from pathlib import Path
 
-    from .plugins import collect_plugin_cli_overrides
-    from .render.links import add_markdown_link_refs
-    from .render.trace import compute_input_token_details, format_trace_output
+    from .plugins.cli import collect_plugin_cli_overrides
     from .references import (
         concat_refs,
         create_file_references,
         split_path_and_symbols,
     )
-    from .git.cache import ensure_repo, expand_git_paths
-    from .git.listing import list_git_target_refs
-    from .git.target import github_blob_to_raw_url, parse_git_target
-    from .plugins.resolve import list_plugin_targets
 
     command_params = dict(ctx.params)
     command_params.update(extra_params)
     plugin_overrides = _merge_cli_overrides(
-        collect_plugin_cli_overrides("cat", command_params),
+        collect_plugin_cli_overrides("cat", command_params, command=ctx.command),
         _video_cli_overrides(command_params),
     )
 
@@ -2947,6 +3081,11 @@ def cat_cmd(
     if list_mode:
         if use_rev:
             raise click.ClickException("--list does not support --rev")
+        from .git.cache import ensure_repo
+        from .git.listing import list_git_target_refs
+        from .git.target import parse_git_target
+        from .plugins.resolve import list_plugin_targets
+
         listing_targets: list[str] = []
         listing_envelopes: list[dict] = []
         unsupported: list[str] = []
@@ -3022,6 +3161,9 @@ def cat_cmd(
 
     for p in expanded_all_paths:
         if p.startswith("http://") or p.startswith("https://"):
+            from .git.cache import ensure_repo, expand_git_paths
+            from .git.target import github_blob_to_raw_url, parse_git_target
+
             tgt = parse_git_target(p)
             if tgt:
                 repo_dir = ensure_repo(
@@ -3089,6 +3231,9 @@ def cat_cmd(
         elif os.path.exists(p):
             add_file_refs([p])
         else:
+            from .git.cache import ensure_repo, expand_git_paths
+            from .git.target import parse_git_target
+
             tgt = parse_git_target(p)
             if tgt:
                 repo_dir = ensure_repo(
@@ -3121,6 +3266,7 @@ def cat_cmd(
     ]
 
     if link_depth > 0 and not use_rev:
+        from .render.links import add_markdown_link_refs
         from .render.markitdown import MarkItDownConversionError
 
         try:
@@ -3144,6 +3290,8 @@ def cat_cmd(
     max_tokens_budget = ctx.obj.get("max_tokens")
     need_token_details = bool(max_tokens_budget) or trace
     if need_token_details:
+        from .render.trace import compute_input_token_details, format_trace_output
+
         budget_refs = []
         for ref in refs:
             path = getattr(ref, "path", None) or getattr(ref, "url", None)
@@ -3194,6 +3342,8 @@ def cat_cmd(
         result = f"{result}\n\n{blocks}" if result else blocks
 
     if trace:
+        from .render.trace import format_trace_output
+
         stdin_data = ctx.obj.get("stdin_data", "")
         trace_output = format_trace_output(
             input_refs,

@@ -20,6 +20,18 @@ class _PluginCandidate:
     plugin: LoadedPlugin
 
 
+@dataclass(frozen=True)
+class PluginEntrypointInfo:
+    name: str
+    value: str
+    origin: str
+    entrypoint: Any
+
+
+_CACHE_GENERATION = 0
+_LOADED_BY_ORIGIN: dict[str, _PluginCandidate | None] = {}
+
+
 def _warn(message: str) -> None:
     print(f"Warning: {message}", file=sys.stderr, flush=True)
 
@@ -210,85 +222,119 @@ def _iter_plugin_entrypoints() -> list[Any]:
     return []
 
 
-def _load_entrypoint_plugins() -> list[_PluginCandidate]:
-    plugins: list[_PluginCandidate] = []
+@lru_cache(maxsize=1)
+def get_plugin_entrypoints() -> tuple[PluginEntrypointInfo, ...]:
+    descriptors: list[PluginEntrypointInfo] = []
     for entrypoint in _iter_plugin_entrypoints():
         ep_name = _as_name(getattr(entrypoint, "name", None)) or "unknown"
         ep_value = _as_name(getattr(entrypoint, "value", None)) or ep_name
-        origin = f"entrypoint:{ep_value}"
-        try:
-            exported = entrypoint.load()
-        except Exception as exc:
-            _warn(f"entrypoint plugin '{ep_name}' failed to load: {exc}")
-            continue
-
-        module = exported if isinstance(exported, ModuleType) else None
-        plugin_obj = module if module is not None else exported
-
-        name = _as_name(getattr(plugin_obj, "PLUGIN_NAME", None)) or ep_name
-        api_version = _as_name(getattr(plugin_obj, "PLUGIN_API_VERSION", None))
-        if api_version and api_version != PLUGIN_API_VERSION:
-            _warn(
-                f"entrypoint plugin '{name}' api_version={api_version!r} is unsupported"
+        descriptors.append(
+            PluginEntrypointInfo(
+                name=ep_name,
+                value=ep_value,
+                origin=f"entrypoint:{ep_value}",
+                entrypoint=entrypoint,
             )
-            continue
+        )
+    return tuple(descriptors)
 
+
+def _load_single_entrypoint(
+    descriptor: PluginEntrypointInfo,
+) -> _PluginCandidate | None:
+    if descriptor.origin in _LOADED_BY_ORIGIN:
+        return _LOADED_BY_ORIGIN[descriptor.origin]
+
+    ep_name = descriptor.name
+    ep_value = descriptor.value
+    origin = descriptor.origin
+    entrypoint = descriptor.entrypoint
+    try:
+        exported = entrypoint.load()
+    except Exception as exc:
+        _warn(f"entrypoint plugin '{ep_name}' failed to load: {exc}")
+        _LOADED_BY_ORIGIN[origin] = None
+        return None
+
+    module = exported if isinstance(exported, ModuleType) else None
+    plugin_obj = module if module is not None else exported
+
+    name = _as_name(getattr(plugin_obj, "PLUGIN_NAME", None)) or ep_name
+    api_version = _as_name(getattr(plugin_obj, "PLUGIN_API_VERSION", None))
+    if api_version and api_version != PLUGIN_API_VERSION:
+        _warn(
+            f"entrypoint plugin '{name}' api_version={api_version!r} is unsupported"
+        )
+        _LOADED_BY_ORIGIN[origin] = None
+        return None
+
+    priority = 0
+    try:
+        priority = int(getattr(plugin_obj, "PLUGIN_PRIORITY", 0))
+    except Exception:
         priority = 0
+    distribution = getattr(entrypoint, "dist", None)
+    distribution_version = _as_name(getattr(distribution, "version", None))
+    revision = (
+        f"{ep_value}@{distribution_version}" if distribution_version else ep_value
+    )
+
+    transcription_providers = None
+    get_providers = getattr(plugin_obj, "get_transcription_providers", None)
+    if callable(get_providers):
         try:
-            priority = int(getattr(plugin_obj, "PLUGIN_PRIORITY", 0))
-        except Exception:
-            priority = 0
-        distribution = getattr(entrypoint, "dist", None)
-        distribution_version = _as_name(getattr(distribution, "version", None))
-        revision = (
-            f"{ep_value}@{distribution_version}" if distribution_version else ep_value
-        )
+            transcription_providers = get_providers()
+        except Exception as exc:
+            _warn(
+                f"entrypoint plugin '{name}' transcription provider discovery failed: {exc}"
+            )
+            _LOADED_BY_ORIGIN[origin] = None
+            return None
+    transcription_gates = None
+    get_gates = getattr(plugin_obj, "get_transcription_gates", None)
+    if callable(get_gates):
+        try:
+            transcription_gates = get_gates()
+        except Exception as exc:
+            _warn(
+                f"entrypoint plugin '{name}' transcription gate discovery failed: {exc}"
+            )
+            _LOADED_BY_ORIGIN[origin] = None
+            return None
 
-        transcription_providers = None
-        get_providers = getattr(plugin_obj, "get_transcription_providers", None)
-        if callable(get_providers):
-            try:
-                transcription_providers = get_providers()
-            except Exception as exc:
-                _warn(
-                    f"entrypoint plugin '{name}' transcription provider discovery failed: {exc}"
-                )
-                continue
-        transcription_gates = None
-        get_gates = getattr(plugin_obj, "get_transcription_gates", None)
-        if callable(get_gates):
-            try:
-                transcription_gates = get_gates()
-            except Exception as exc:
-                _warn(
-                    f"entrypoint plugin '{name}' transcription gate discovery failed: {exc}"
-                )
-                continue
+    loaded = _validate_plugin_callables(
+        name=name,
+        origin=origin,
+        can_resolve=getattr(plugin_obj, "can_resolve", None),
+        resolve=getattr(plugin_obj, "resolve", None),
+        list_targets=getattr(plugin_obj, "list_targets", None),
+        materialize=getattr(plugin_obj, "materialize", None),
+        register_auth_command=getattr(plugin_obj, "register_auth_command", None),
+        classify_target=getattr(plugin_obj, "classify_target", None),
+        normalize_manifest_config=getattr(
+            plugin_obj, "normalize_manifest_config", None
+        ),
+        register_cli_options=getattr(plugin_obj, "register_cli_options", None),
+        collect_cli_overrides=getattr(plugin_obj, "collect_cli_overrides", None),
+        probe_freshness=getattr(plugin_obj, "probe_freshness", None),
+        register_command=getattr(plugin_obj, "register_command", None),
+        transcription_providers=transcription_providers,
+        transcription_gates=transcription_gates,
+        plugin_kind=getattr(plugin_obj, "PLUGIN_KIND", None),
+        priority=priority,
+        revision=revision,
+    )
+    candidate = _PluginCandidate(plugin=loaded) if loaded is not None else None
+    _LOADED_BY_ORIGIN[origin] = candidate
+    return candidate
 
-        loaded = _validate_plugin_callables(
-            name=name,
-            origin=origin,
-            can_resolve=getattr(plugin_obj, "can_resolve", None),
-            resolve=getattr(plugin_obj, "resolve", None),
-            list_targets=getattr(plugin_obj, "list_targets", None),
-            materialize=getattr(plugin_obj, "materialize", None),
-            register_auth_command=getattr(plugin_obj, "register_auth_command", None),
-            classify_target=getattr(plugin_obj, "classify_target", None),
-            normalize_manifest_config=getattr(
-                plugin_obj, "normalize_manifest_config", None
-            ),
-            register_cli_options=getattr(plugin_obj, "register_cli_options", None),
-            collect_cli_overrides=getattr(plugin_obj, "collect_cli_overrides", None),
-            probe_freshness=getattr(plugin_obj, "probe_freshness", None),
-            register_command=getattr(plugin_obj, "register_command", None),
-            transcription_providers=transcription_providers,
-            transcription_gates=transcription_gates,
-            plugin_kind=getattr(plugin_obj, "PLUGIN_KIND", None),
-            priority=priority,
-            revision=revision,
-        )
-        if loaded is not None:
-            plugins.append(_PluginCandidate(plugin=loaded))
+
+def _load_entrypoint_plugins() -> list[_PluginCandidate]:
+    plugins: list[_PluginCandidate] = []
+    for descriptor in get_plugin_entrypoints():
+        candidate = _load_single_entrypoint(descriptor)
+        if candidate is not None:
+            plugins.append(candidate)
     return plugins
 
 
@@ -335,5 +381,17 @@ def get_loaded_plugins() -> tuple[LoadedPlugin, ...]:
     return tuple(loaded)
 
 
+def plugin_cache_generation() -> int:
+    return _CACHE_GENERATION
+
+
+def plugins_loaded() -> bool:
+    return get_loaded_plugins.cache_info().currsize > 0
+
+
 def clear_loaded_plugins_cache() -> None:
+    global _CACHE_GENERATION
+    _CACHE_GENERATION += 1
+    _LOADED_BY_ORIGIN.clear()
+    get_plugin_entrypoints.cache_clear()
     get_loaded_plugins.cache_clear()

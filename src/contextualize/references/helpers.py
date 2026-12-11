@@ -178,13 +178,8 @@ def _looks_like_bare_external_target(spec: str) -> bool:
 
 
 def split_spec_symbols(spec: str) -> tuple[str, list[str]]:
-    try:
-        from ..plugins.resolve import plugin_target_provider
-
-        if plugin_target_provider(spec) is not None:
-            return spec, []
-    except Exception:
-        pass
+    if ":" not in spec:
+        return spec, []
     if spec.startswith("at://"):
         return spec, []
     if spec.startswith("whatsapp:"):
@@ -195,13 +190,27 @@ def split_spec_symbols(spec: str) -> tuple[str, list[str]]:
         return spec, []
     if "://" in spec:
         return spec, []
+    if _looks_like_bare_external_target(spec):
+        return spec, []
+    base, symbols = split_path_and_symbols(spec)
+    if (
+        symbols
+        and os.path.isfile(base)
+        and (os.sep in base or "/" in base or "." in base)
+    ):
+        return base, symbols
+    try:
+        from ..plugins.resolve import plugin_target_provider
+
+        if plugin_target_provider(spec) is not None:
+            return spec, []
+    except Exception:
+        pass
     from ..git.target import parse_git_target
 
     if parse_git_target(spec):
         return spec, []
-    if _looks_like_bare_external_target(spec):
-        return spec, []
-    return split_path_and_symbols(spec)
+    return base, symbols
 
 
 def parse_git_url_target(url: str) -> GitTarget | None:
